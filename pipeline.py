@@ -1,8 +1,11 @@
 import io
 import numpy as np
 from PIL import Image
+from pyspark.ml.classification import LogisticRegression
+from pyspark.ml.evaluation import MulticlassClassificationEvaluator
+from pyspark.ml.feature import VectorAssembler
 from pyspark.sql import SparkSession
-from pyspark.sql.functions import col, lower, regexp_extract, sha2, udf
+from pyspark.sql.functions import col, lower, rand, regexp_extract, sha2, udf, when
 from pyspark.sql.types import StringType, DoubleType
 
 
@@ -46,8 +49,50 @@ df = df.withColumn("label", udf(sain_ou_malade, StringType())(col("dossier")))
 df = df.withColumn("taux_vert", udf(taux_vert, DoubleType())(col("content")))
 df = df.withColumn("taux_marron", udf(taux_marron, DoubleType())(col("content")))
 
-df = df.select("path", "dossier", "label", "taux_vert", "taux_marron")
+df = df.select("path", "dossier", "label", "taux_vert", "taux_marron").cache()
 df.show(10, truncate=False)
 df.groupBy("label").count().show()
+
+# Etape 3 : preparer les variables du modele
+df = df.withColumn("label_num", when(col("label") == "sain", 0.0).otherwise(1.0))
+assembleur = VectorAssembler(inputCols=["taux_vert", "taux_marron"], outputCol="features")
+df_modele = assembleur.transform(df)
+
+# Etape 4 : entrainer et evaluer la regression logistique
+entrainement, test = df_modele.randomSplit([0.8, 0.2], seed=42)
+
+effectifs = entrainement.groupBy("label").count().orderBy("label")
+print("effectifs d'entrainement avant equilibrage :")
+effectifs.show()
+nombre = {ligne.label: ligne["count"] for ligne in effectifs.collect()}
+if "sain" not in nombre or "malade" not in nombre:
+    raise ValueError("Il faut des images saines et malades dans l'entrainement.")
+
+nombre_saines = nombre["sain"]
+nombre_malades = nombre["malade"]
+a_retirer = max(0, nombre_malades - nombre_saines)
+print("nombre de feuilles malades a retirer :", a_retirer)
+
+saines = entrainement.filter(col("label") == "sain")
+malades = (
+    entrainement.filter(col("label") == "malade")
+    .orderBy(rand(seed=42), col("path"))
+    .limit(nombre_malades - a_retirer)
+)
+entrainement_equilibre = saines.unionByName(malades)
+print("effectifs d'entrainement apres equilibrage :")
+entrainement_equilibre.groupBy("label").count().orderBy("label").show()
+
+regression = LogisticRegression(featuresCol="features", labelCol="label_num")
+modele = regression.fit(entrainement_equilibre)
+predictions = modele.transform(test).withColumn(
+    "prediction_label", when(col("prediction") == 0.0, "sain").otherwise("malade")
+)
+
+evaluateur = MulticlassClassificationEvaluator(labelCol="label_num", metricName="accuracy")
+print("nombre d'images de test :", predictions.count())
+print(f"bonnes predictions sur le test : {evaluateur.evaluate(predictions):.2%}")
+predictions.groupBy("label", "prediction_label").count().orderBy("label", "prediction_label").show()
+predictions.select("features", "label", "prediction_label", "probability").show(10, truncate=False)
 
 spark.stop()
